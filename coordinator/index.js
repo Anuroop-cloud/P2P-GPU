@@ -1,11 +1,17 @@
-const express = require('express');
+﻿const express = require('express');
 const http = require('http');
+const path = require('path');
+const { randomUUID } = require('crypto');
 const { Server } = require('socket.io');
+const JSZip = require('jszip');
 
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT || 3000);
+const JOB_BODY_LIMIT = process.env.JOB_BODY_LIMIT || '200mb';
+const AGENT_HEARTBEAT_TIMEOUT_MS = Number(process.env.AGENT_HEARTBEAT_TIMEOUT_MS || 30000);
 
 const app = express();
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: JOB_BODY_LIMIT }));
+app.use(express.static(path.join(__dirname, 'public')));
 
 const server = http.createServer(app);
 const io = new Server(server, {
@@ -16,116 +22,200 @@ const io = new Server(server, {
 
 const jobs = new Map();
 const pendingQueue = [];
-const idleAgents = new Set();
-const agentState = new Map(); // socketId -> { busy: boolean, currentJobId: string | null }
-const clientState = new Set();
-let nextJobId = 1;
+const agents = new Map();
+const clients = new Set();
 
 function generateJobId() {
-  const id = `job-${nextJobId}`;
-  nextJobId += 1;
-  return id;
+  return `job-${randomUUID().slice(0, 8)}`;
 }
 
-function getJob(jobId) {
-  return jobs.get(jobId);
+function normalizeRequirements(payload = {}) {
+  return {
+    gpuRequired: payload.gpu_required !== false,
+    ramGb: Math.max(1, Number(payload.ram_gb || 8)),
+    cpuCores: Math.max(0.25, Number(payload.cpu_cores || 2)),
+  };
 }
 
-function enqueueJob(job) {
-  jobs.set(job.id, job);
-  pendingQueue.push(job.id);
+async function buildCodeZipFromSource(mainScript, code) {
+  const zip = new JSZip();
+  zip.file(mainScript, code);
+  zip.file('job_meta.json', JSON.stringify({ main_script: mainScript }));
+  return zip.generateAsync({ type: 'base64', compression: 'DEFLATE' });
 }
 
-function emitToJobOwner(job, eventName, payload) {
-  if (!job || !job.ownerSocketId) {
+async function createJob(payload = {}) {
+  const fallbackMainScript =
+    typeof payload.main_script === 'string' && payload.main_script.trim().length > 0
+      ? payload.main_script.trim()
+      : (typeof payload.filename === 'string' && payload.filename.trim().length > 0 ? payload.filename.trim() : 'main.py');
+
+  let codeZip = payload.code_zip;
+  if (typeof codeZip !== 'string' || codeZip.trim().length === 0) {
+    if (typeof payload.code === 'string' && payload.code.trim().length > 0) {
+      codeZip = await buildCodeZipFromSource(fallbackMainScript, payload.code);
+    } else {
+      throw new Error('Body must include non-empty string field: code_zip (or code for web UI)');
+    }
+  }
+
+  const req = normalizeRequirements(payload);
+  const jobId = typeof payload.job_id === 'string' && payload.job_id.trim() ? payload.job_id.trim() : generateJobId();
+
+  return {
+    id: jobId,
+    codeZip,
+    filename: typeof payload.filename === 'string' && payload.filename.trim() ? payload.filename.trim() : fallbackMainScript,
+    mainScript: fallbackMainScript,
+    gpuRequired: req.gpuRequired,
+    ramGb: req.ramGb,
+    cpuCores: req.cpuCores,
+    ownerSocketId: typeof payload.owner_socket_id === 'string' ? payload.owner_socket_id : null,
+    status: 'queued',
+    assignedAgentId: null,
+    createdAt: new Date().toISOString(),
+    startedAt: null,
+    completedAt: null,
+    exitCode: null,
+    resultZip: null,
+    logs: [],
+  };
+}
+
+function emitToOwner(job, eventName, payload) {
+  if (!job) {
     return;
   }
-  io.to(job.ownerSocketId).emit(eventName, payload);
+
+  if (job.ownerSocketId && clients.has(job.ownerSocketId)) {
+    io.to(job.ownerSocketId).emit(eventName, payload);
+    return;
+  }
+
+  // Fallback for single-client submissions where socket ids can drift across transports.
+  for (const clientSocketId of clients) {
+    io.to(clientSocketId).emit(eventName, payload);
+  }
+}
+
+function isAgentEligibleForJob(agent, job) {
+  if (!agent || agent.busy) {
+    return false;
+  }
+
+  const caps = agent.capabilities || {};
+  const hasGpu = Boolean(caps.gpu);
+  const ramGb = Number(caps.ram_gb || 0);
+  const cpuCores = Number(caps.cpu_cores || 0);
+
+  if (job.gpuRequired && !hasGpu) {
+    return false;
+  }
+  if (ramGb > 0 && ramGb < job.ramGb) {
+    return false;
+  }
+  if (cpuCores > 0 && cpuCores < job.cpuCores) {
+    return false;
+  }
+
+  return true;
+}
+
+function findEligibleAgent(job) {
+  for (const agent of agents.values()) {
+    if (isAgentEligibleForJob(agent, job)) {
+      return agent;
+    }
+  }
+  return null;
 }
 
 function assignJobs() {
-  while (pendingQueue.length > 0 && idleAgents.size > 0) {
-    const jobId = pendingQueue.shift();
-    const job = getJob(jobId);
+  while (pendingQueue.length > 0) {
+    const headJobId = pendingQueue[0];
+    const job = jobs.get(headJobId);
 
     if (!job || job.status !== 'queued') {
+      pendingQueue.shift();
       continue;
     }
 
-    const [agentSocketId] = idleAgents;
-    idleAgents.delete(agentSocketId);
-
-    const state = agentState.get(agentSocketId);
-    if (!state) {
-      continue;
+    const selectedAgent = findEligibleAgent(job);
+    if (!selectedAgent) {
+      break;
     }
 
-    state.busy = true;
-    state.currentJobId = jobId;
+    pendingQueue.shift();
+    selectedAgent.busy = true;
+    selectedAgent.currentJobId = job.id;
 
     job.status = 'running';
-    job.assignedAgentId = agentSocketId;
+    job.assignedAgentId = selectedAgent.socketId;
     job.startedAt = new Date().toISOString();
 
-    emitToJobOwner(job, 'job_status', {
+    emitToOwner(job, 'job_status', {
       jobId: job.id,
       status: job.status,
       assignedAgentId: job.assignedAgentId,
       startedAt: job.startedAt,
     });
 
-    io.to(agentSocketId).emit('assign_job', {
+    io.to(selectedAgent.socketId).emit('assign_job', {
       jobId: job.id,
-      code: job.code,
+      codeZip: job.codeZip,
       filename: job.filename,
+      mainScript: job.mainScript,
+      gpuRequired: job.gpuRequired,
+      ramGb: job.ramGb,
+      cpuCores: job.cpuCores,
     });
 
-    console.log(`[coordinator] Assigned ${job.id} to agent ${agentSocketId}`);
+    console.log(`[coordinator] Assigned ${job.id} to agent ${selectedAgent.socketId}`);
   }
 }
 
+function enqueueJob(job) {
+  jobs.set(job.id, job);
+  pendingQueue.push(job.id);
+  assignJobs();
+}
+
 app.get('/health', (_req, res) => {
+  const connectedAgents = Array.from(agents.values()).map((a) => ({
+    socketId: a.socketId,
+    hostname: a.hostname,
+    busy: a.busy,
+    currentJobId: a.currentJobId,
+    capabilities: a.capabilities,
+    lastHeartbeat: a.lastHeartbeat,
+  }));
+
   res.json({
     ok: true,
     pendingJobs: pendingQueue.length,
-    connectedAgents: agentState.size,
-    idleAgents: idleAgents.size,
+    agentCount: agents.size,
+    clientCount: clients.size,
+    agents: connectedAgents,
   });
 });
 
-app.post('/job', (req, res) => {
-  const { code, filename } = req.body || {};
+app.post('/job', async (req, res) => {
+  try {
+    const job = await createJob(req.body || {});
+    enqueueJob(job);
 
-  if (typeof code !== 'string' || code.trim().length === 0) {
-    return res.status(400).json({ error: 'Body must include non-empty string field: code' });
+    return res.status(202).json({
+      jobId: job.id,
+      status: job.status,
+      createdAt: job.createdAt,
+    });
+  } catch (err) {
+    return res.status(400).json({ error: String(err.message || err) });
   }
-
-  const job = {
-    id: generateJobId(),
-    filename: typeof filename === 'string' && filename.trim().length > 0 ? filename : 'received.py',
-    code,
-    status: 'queued',
-    createdAt: new Date().toISOString(),
-    startedAt: null,
-    completedAt: null,
-    ownerSocketId: null,
-    assignedAgentId: null,
-    exitCode: null,
-    logs: [], // { index, stream, line, ts }
-  };
-
-  enqueueJob(job);
-  assignJobs();
-
-  return res.status(202).json({
-    jobId: job.id,
-    status: job.status,
-  });
 });
 
-app.get('/job/:jobId', (req, res) => {
-  const job = getJob(req.params.jobId);
-
+app.get('/job/:id', (req, res) => {
+  const job = jobs.get(req.params.id);
   if (!job) {
     return res.status(404).json({ error: 'Job not found' });
   }
@@ -136,99 +226,134 @@ app.get('/job/:jobId', (req, res) => {
     createdAt: job.createdAt,
     startedAt: job.startedAt,
     completedAt: job.completedAt,
-    ownerSocketId: job.ownerSocketId,
     exitCode: job.exitCode,
     assignedAgentId: job.assignedAgentId,
-    totalLogs: job.logs.length,
+    gpuRequired: job.gpuRequired,
+    ramGb: job.ramGb,
+    cpuCores: job.cpuCores,
+    logCount: job.logs.length,
+    resultAvailable: Boolean(job.resultZip),
   });
 });
 
-app.get('/job/:jobId/logs', (req, res) => {
-  const job = getJob(req.params.jobId);
-
+app.get('/job/:id/logs', (req, res) => {
+  const job = jobs.get(req.params.id);
   if (!job) {
     return res.status(404).json({ error: 'Job not found' });
   }
 
-  const fromRaw = req.query.from;
-  const from = Number.isFinite(Number(fromRaw)) ? Math.max(0, Number(fromRaw)) : 0;
+  const from = Math.max(0, Number(req.query.from || 0));
   const logs = job.logs.slice(from);
 
   return res.json({
     jobId: job.id,
     status: job.status,
     exitCode: job.exitCode,
-    completed: job.status === 'completed' || job.status === 'failed',
     nextFrom: from + logs.length,
     logs,
   });
+});
+
+app.get('/job/:id/result', (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job) {
+    return res.status(404).json({ error: 'Job not found' });
+  }
+  if (!job.resultZip) {
+    return res.status(404).json({ error: 'Result not available' });
+  }
+  return res.json({ jobId: job.id, resultZip: job.resultZip });
 });
 
 io.on('connection', (socket) => {
   const role = socket.handshake.query.role;
 
   if (role === 'agent') {
-    agentState.set(socket.id, { busy: false, currentJobId: null });
-    idleAgents.add(socket.id);
+    agents.set(socket.id, {
+      socketId: socket.id,
+      hostname: 'unknown',
+      capabilities: {
+        gpu: false,
+        ram_gb: 0,
+        cpu_cores: 0,
+      },
+      busy: false,
+      currentJobId: null,
+      lastHeartbeat: Date.now(),
+    });
 
     console.log(`[coordinator] Agent connected: ${socket.id}`);
-    assignJobs();
 
     socket.on('register_agent', (payload = {}) => {
+      const agent = agents.get(socket.id);
+      if (!agent) {
+        return;
+      }
+      agent.hostname = typeof payload.hostname === 'string' ? payload.hostname : 'unknown';
+      agent.capabilities = payload.capabilities || agent.capabilities;
+      agent.lastHeartbeat = Date.now();
       console.log(`[coordinator] Agent registered: ${socket.id}`, payload);
+      assignJobs();
+    });
+
+    socket.on('agent_heartbeat', () => {
+      const agent = agents.get(socket.id);
+      if (agent) {
+        agent.lastHeartbeat = Date.now();
+      }
     });
 
     socket.on('job_log', (payload = {}) => {
-      const { jobId, line, stream } = payload;
-
+      const { jobId } = payload;
       if (typeof jobId !== 'string') {
         return;
       }
 
-      const job = getJob(jobId);
+      const job = jobs.get(jobId);
       if (!job) {
         return;
       }
 
       const logEntry = {
         index: job.logs.length,
-        stream: stream === 'stderr' ? 'stderr' : 'stdout',
-        line: typeof line === 'string' ? line : String(line ?? ''),
+        stream: payload.stream === 'stderr' ? 'stderr' : 'stdout',
+        line: typeof payload.line === 'string' ? payload.line : String(payload.line ?? ''),
         ts: new Date().toISOString(),
       };
 
       job.logs.push(logEntry);
-      emitToJobOwner(job, 'job_log', { jobId, ...logEntry });
+      emitToOwner(job, 'job_log', { jobId, ...logEntry });
     });
 
     socket.on('job_complete', (payload = {}) => {
-      const { jobId, exitCode } = payload;
-
+      const { jobId } = payload;
       if (typeof jobId !== 'string') {
         return;
       }
 
-      const job = getJob(jobId);
+      const job = jobs.get(jobId);
       if (!job) {
         return;
       }
 
-      job.exitCode = Number.isInteger(exitCode) ? exitCode : Number(exitCode ?? 1);
-      job.status = job.exitCode === 0 ? 'completed' : 'failed';
-      job.completedAt = new Date().toISOString();
-
-      const state = agentState.get(socket.id);
-      if (state) {
-        state.busy = false;
-        state.currentJobId = null;
-        idleAgents.add(socket.id);
+      const agent = agents.get(socket.id);
+      if (agent) {
+        agent.busy = false;
+        agent.currentJobId = null;
+        agent.lastHeartbeat = Date.now();
       }
 
-      emitToJobOwner(job, 'job_complete', {
+      job.exitCode = Number.isFinite(Number(payload.exitCode)) ? Number(payload.exitCode) : 1;
+      job.status = typeof payload.status === 'string' ? payload.status : (job.exitCode === 0 ? 'completed' : 'failed');
+      job.completedAt = new Date().toISOString();
+      job.resultZip = typeof payload.resultZip === 'string' ? payload.resultZip : null;
+
+      emitToOwner(job, 'job_complete', {
         jobId: job.id,
         status: job.status,
         exitCode: job.exitCode,
         completedAt: job.completedAt,
+        resultZip: job.resultZip,
       });
 
       console.log(`[coordinator] Job ${job.id} finished with exit code ${job.exitCode}`);
@@ -236,12 +361,12 @@ io.on('connection', (socket) => {
     });
 
     socket.on('disconnect', () => {
-      const state = agentState.get(socket.id);
-
-      if (state && state.busy && state.currentJobId) {
-        const job = getJob(state.currentJobId);
+      const agent = agents.get(socket.id);
+      if (agent && agent.busy && agent.currentJobId) {
+        const job = jobs.get(agent.currentJobId);
         if (job && job.status === 'running') {
           job.status = 'failed';
+          job.exitCode = 1;
           job.completedAt = new Date().toISOString();
           const logEntry = {
             index: job.logs.length,
@@ -250,19 +375,17 @@ io.on('connection', (socket) => {
             ts: new Date().toISOString(),
           };
           job.logs.push(logEntry);
-
-          emitToJobOwner(job, 'job_log', { jobId: job.id, ...logEntry });
-          emitToJobOwner(job, 'job_complete', {
+          emitToOwner(job, 'job_log', { jobId: job.id, ...logEntry });
+          emitToOwner(job, 'job_complete', {
             jobId: job.id,
             status: job.status,
-            exitCode: 1,
+            exitCode: job.exitCode,
             completedAt: job.completedAt,
           });
         }
       }
 
-      agentState.delete(socket.id);
-      idleAgents.delete(socket.id);
+      agents.delete(socket.id);
       console.log(`[coordinator] Agent disconnected: ${socket.id}`);
     });
 
@@ -270,61 +393,31 @@ io.on('connection', (socket) => {
   }
 
   if (role === 'client') {
-    clientState.add(socket.id);
+    clients.add(socket.id);
     console.log(`[coordinator] Client connected: ${socket.id}`);
 
-    socket.on('submit_job', (payload = {}, ack) => {
-      const { code, filename } = payload || {};
-
-      if (typeof code !== 'string' || code.trim().length === 0) {
-        if (typeof ack === 'function') {
-          ack({ ok: false, error: 'Payload must include non-empty string field: code' });
-        }
-        return;
-      }
-
-      const job = {
-        id: generateJobId(),
-        filename: typeof filename === 'string' && filename.trim().length > 0 ? filename : 'received.py',
-        code,
-        status: 'queued',
-        createdAt: new Date().toISOString(),
-        startedAt: null,
-        completedAt: null,
-        ownerSocketId: socket.id,
-        assignedAgentId: null,
-        exitCode: null,
-        logs: [],
-      };
-
-      enqueueJob(job);
-      assignJobs();
-
-      const acceptedPayload = {
-        ok: true,
-        jobId: job.id,
-        status: job.status,
-        createdAt: job.createdAt,
-      };
-
-      if (typeof ack === 'function') {
-        ack(acceptedPayload);
-      }
-
-      socket.emit('job_accepted', acceptedPayload);
-    });
-
     socket.on('disconnect', () => {
-      clientState.delete(socket.id);
+      clients.delete(socket.id);
       console.log(`[coordinator] Client disconnected: ${socket.id}`);
     });
-
     return;
   }
 
   socket.emit('error_message', { message: 'Unsupported websocket role. Use role=agent or role=client.' });
   socket.disconnect(true);
 });
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [socketId, agent] of agents.entries()) {
+    if (now - agent.lastHeartbeat <= AGENT_HEARTBEAT_TIMEOUT_MS) {
+      continue;
+    }
+    console.warn(`[coordinator] Removing stale agent ${socketId}`);
+    agents.delete(socketId);
+  }
+  assignJobs();
+}, 5000);
 
 server.listen(PORT, () => {
   console.log(`[coordinator] Listening on http://0.0.0.0:${PORT}`);

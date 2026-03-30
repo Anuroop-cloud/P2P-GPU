@@ -1,0 +1,98 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: "Segoe UI", Tahoma, sans-serif;
+  background: #f6f7fb;
+  color: #1f2937;
+}
+
+.layout {
+  max-width: 920px;
+  margin: 24px auto;
+  padding: 0 16px 32px;
+}
+
+h1 {
+  margin: 0 0 6px;
+}
+
+.card {
+  background: #fff;
+  border: 1px solid #d8dee9;
+  border-radius: 10px;
+  padding: 14px;
+  margin-top: 14px;
+}
+
+.row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+  margin: 10px 0;
+}
+
+label {
+  display: block;
+  font-size: 13px;
+  margin: 8px 0 4px;
+}
+
+input,
+textarea,
+button {
+  width: 100%;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid #c4cdd5;
+  font-size: 14px;
+}
+
+button {
+  cursor: pointer;
+  background: #1662c4;
+  color: #fff;
+  border-color: #1662c4;
+  max-width: 240px;
+}
+
+button:hover {
+  background: #0f4d9d;
+}
+
+.muted {
+  color: #6b7280;
+  font-size: 13px;
+}
+
+.pill {
+  display: inline-block;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: #fee2e2;
+  color: #991b1b;
+  font-size: 12px;
+}
+
+.pill.ok {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.logbox {
+  background: #0f172a;
+  color: #dbeafe;
+  padding: 10px;
+  border-radius: 8px;
+  min-height: 140px;
+  overflow: auto;
+  white-space: pre-wrap;
+}

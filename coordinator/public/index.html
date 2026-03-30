@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>P2P-GPU Basic UI</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main class="layout">
+    <h1>P2P-GPU Basic Frontend</h1>
+    <p class="muted">Step-by-step test UI for coordinator, agent, and job logs.</p>
+
+    <section class="card">
+      <h2>1) Connection</h2>
+      <div class="row">
+        <button id="connectBtn">Connect Client Socket</button>
+        <span id="connStatus" class="pill">Disconnected</span>
+      </div>
+      <p class="muted">Socket ID: <span id="socketId">-</span></p>
+    </section>
+
+    <section class="card">
+      <h2>2) Submit Job</h2>
+      <label>Main Script Name</label>
+      <input id="mainScript" value="train.py" />
+
+      <label>Python Code</label>
+      <textarea id="codeInput" rows="10">import time
+print("frontend job start")
+for i in range(3):
+    print(f"frontend step={i}")
+    time.sleep(0.3)
+print("frontend job done")
+</textarea>
+
+      <div class="grid">
+        <label><input id="gpuRequired" type="checkbox" checked /> GPU required</label>
+        <label>RAM GB <input id="ramGb" type="number" min="1" value="8" /></label>
+        <label>CPU cores <input id="cpuCores" type="number" min="1" step="0.25" value="2" /></label>
+      </div>
+
+      <button id="submitBtn">Submit</button>
+      <p id="submitStatus" class="muted">No job submitted yet.</p>
+    </section>
+
+    <section class="card">
+      <h2>3) Cluster Health</h2>
+      <button id="refreshHealthBtn">Refresh Health</button>
+      <pre id="healthBox" class="logbox">{}</pre>
+    </section>
+
+    <section class="card">
+      <h2>4) Live Logs</h2>
+      <pre id="logBox" class="logbox"></pre>
+    </section>
+  </main>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
